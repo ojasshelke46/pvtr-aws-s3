@@ -2,9 +2,9 @@ package data
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +40,18 @@ type Payload struct {
 
 	// CloudTrail data event logging
 	CloudTrail *CloudTrailData
+
+	// Access control lists
+	ACL *ACLData
+
+	// Lifecycle rules
+	Lifecycle *LifecycleData
+
+	// Cross-origin resource sharing rules
+	CORS *CORSData
+
+	// Replication rules
+	Replication *ReplicationData
 
 	// Sampled object version evidence for the versioning checks.
 	// Nil when versioning is not enabled or the sample could not be listed.
@@ -102,19 +114,17 @@ type LoggingData struct {
 	LogBucketTags map[string]string
 }
 
-// BucketPolicyData contains analyzed bucket policy information.
-type BucketPolicyData struct {
-	HasSSLOnlyPolicy     bool
-	HasKMSKeyRestriction bool
-	PolicyJSON           string
-}
-
-// CloudTrailData contains CloudTrail data event logging configuration.
+// CloudTrailData describes what the running CloudTrail trails record. Each of
+// the first three fields is the ARN of a trail whose event selectors cover that
+// kind of event for every object in the bucket, or empty if there is none.
 type CloudTrailData struct {
-	// True when a trail's event selectors cover the deletion of every object
-	// in the bucket
-	DeletionsLogged bool
-	TrailARN        *string // the trail that logs them
+	DeletionsTrail string
+	WritesTrail    string
+	ReadsTrail     string
+	// Buckets that the trails deliver their logs to
+	LogBuckets []string
+	// True when the plugin could not read some trail's selectors or status
+	Incomplete bool
 }
 
 // Loader is the SDK-compatible entrypoint.
@@ -172,6 +182,10 @@ func LoadWithOptions(cfg *config.Config, opts ...Option) (any, error) {
 	payload.Logging = fetchLogging(ctx, options.s3Client, bucketName)
 	payload.BucketPolicy = fetchBucketPolicy(ctx, options.s3Client, bucketName)
 	payload.CloudTrail = fetchCloudTrail(ctx, options.cloudTrailClient, bucketName)
+	payload.ACL = fetchACL(ctx, options.s3Client, bucketName)
+	payload.Lifecycle = fetchLifecycle(ctx, options.s3Client, bucketName)
+	payload.CORS = fetchCORS(ctx, options.s3Client, bucketName)
+	payload.Replication = fetchReplication(ctx, options.s3Client, bucketName)
 	if payload.Versioning != nil && payload.Versioning.Status != nil && *payload.Versioning.Status == "Enabled" {
 		payload.ObjectVersions = fetchObjectVersions(ctx, options.s3Client, bucketName)
 	}
@@ -337,6 +351,10 @@ func fetchPublicAccessBlock(ctx context.Context, client S3Client, bucketName str
 	resp, err := client.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{
 		Bucket: &bucketName,
 	})
+	if isNotConfigured(err, "NoSuchPublicAccessBlockConfiguration") {
+		off := false
+		return &PublicAccessBlockData{BlockPublicAcls: &off, BlockPublicPolicy: &off, IgnorePublicAcls: &off, RestrictPublicBuckets: &off}
+	}
 	if err != nil {
 		return nil
 	}
@@ -394,65 +412,6 @@ func fetchBucketTags(ctx context.Context, client S3Client, bucketName string) ma
 	return tags
 }
 
-// bucketPolicyStatement represents a single statement in an S3 bucket policy.
-type bucketPolicyStatement struct {
-	Sid       string      `json:"Sid"`
-	Effect    string      `json:"Effect"`
-	Action    interface{} `json:"Action"` // string or []string
-	Condition interface{} `json:"Condition"`
-}
-
-// bucketPolicyDocument represents an S3 bucket policy document.
-type bucketPolicyDocument struct {
-	Statement []bucketPolicyStatement `json:"Statement"`
-}
-
-func fetchBucketPolicy(ctx context.Context, client S3Client, bucketName string) *BucketPolicyData {
-	resp, err := client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{
-		Bucket: &bucketName,
-	})
-	if err != nil {
-		return nil
-	}
-
-	if resp.Policy == nil {
-		return nil
-	}
-
-	bp := &BucketPolicyData{
-		PolicyJSON: *resp.Policy,
-	}
-
-	var doc bucketPolicyDocument
-	if err := json.Unmarshal([]byte(*resp.Policy), &doc); err != nil {
-		return bp
-	}
-
-	for _, stmt := range doc.Statement {
-		if stmt.Effect != "Deny" {
-			continue
-		}
-
-		condJSON, err := json.Marshal(stmt.Condition)
-		if err != nil {
-			continue
-		}
-		condStr := string(condJSON)
-
-		// Check for SSL-only policy
-		if strings.Contains(condStr, "aws:SecureTransport") && strings.Contains(condStr, "false") {
-			bp.HasSSLOnlyPolicy = true
-		}
-
-		// Check for KMS key restriction
-		if strings.Contains(condStr, "s3:x-amz-server-side-encryption-aws-kms-key-id") {
-			bp.HasKMSKeyRestriction = true
-		}
-	}
-
-	return bp
-}
-
 func fetchCloudTrail(ctx context.Context, client CloudTrailClient, bucketName string) *CloudTrailData {
 	trails, err := client.DescribeTrails(ctx, &cloudtrail.DescribeTrailsInput{})
 	if err != nil {
@@ -465,42 +424,95 @@ func fetchCloudTrail(ctx context.Context, client CloudTrailClient, bucketName st
 			continue
 		}
 
+		// A stopped trail keeps its selectors but records nothing.
+		status, err := client.GetTrailStatus(ctx, &cloudtrail.GetTrailStatusInput{
+			Name: trail.TrailARN,
+		})
+		if err != nil || status.IsLogging == nil {
+			ct.Incomplete = true
+			continue
+		}
+		if !*status.IsLogging {
+			continue
+		}
+		if trail.S3BucketName != nil && !slices.Contains(ct.LogBuckets, *trail.S3BucketName) {
+			ct.LogBuckets = append(ct.LogBuckets, *trail.S3BucketName)
+		}
+
 		selectors, err := client.GetEventSelectors(ctx, &cloudtrail.GetEventSelectorsInput{
 			TrailName: trail.TrailARN,
 		})
 		if err != nil {
+			ct.Incomplete = true
 			continue
 		}
-
-		if logsDeletions(selectors, bucketName) {
-			ct.DeletionsLogged = true
-			ct.TrailARN = trail.TrailARN
-			return ct
+		if ct.DeletionsTrail == "" && logsEvents(selectors, bucketName, deletionEvents) {
+			ct.DeletionsTrail = *trail.TrailARN
+		}
+		if ct.WritesTrail == "" && logsEvents(selectors, bucketName, writeEvents) {
+			ct.WritesTrail = *trail.TrailARN
+		}
+		if ct.ReadsTrail == "" && logsEvents(selectors, bucketName, readEvents) {
+			ct.ReadsTrail = *trail.TrailARN
 		}
 	}
 
 	return ct
 }
 
-// logsDeletions reports whether a trail's event selectors cover every object
-// deletion in the bucket. The selectors can share the work, for example with
-// one selector per event name.
-func logsDeletions(selectors *cloudtrail.GetEventSelectorsOutput, bucketName string) bool {
-	objectPrefix := fmt.Sprintf("arn:aws:s3:::%s/", bucketName)
-	logged := func(eventName string) bool {
-		return slices.ContainsFunc(selectors.EventSelectors, func(es cloudtrailtypes.EventSelector) bool {
-			return classicSelectorCovers(es, objectPrefix)
-		}) || slices.ContainsFunc(selectors.AdvancedEventSelectors, func(aes cloudtrailtypes.AdvancedEventSelector) bool {
-			return advancedSelectorCovers(aes, objectPrefix, eventName)
-		})
-	}
-	return logged("DeleteObject") && logged("DeleteObjects")
+// dataEvents is a kind of S3 data event: its names, and whether CloudTrail
+// counts them as read events.
+type dataEvents struct {
+	readOnly bool
+	names    []string
 }
 
-// classicSelectorCovers reports whether a classic event selector logs write
-// events for every object whose ARN starts with objectPrefix.
-func classicSelectorCovers(es cloudtrailtypes.EventSelector, objectPrefix string) bool {
-	if es.ReadWriteType == cloudtrailtypes.ReadWriteTypeReadOnly {
+// The names are those that CloudTrail logs for the AWS::S3::Object type, from
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html
+var (
+	deletionEvents = dataEvents{names: []string{"DeleteObject", "DeleteObjects"}}
+
+	writeEvents = dataEvents{names: []string{
+		"AbortMultipartUpload", "CompleteMultipartUpload", "CopyObject", "CreateMultipartUpload",
+		"DeleteObject", "DeleteObjectAnnotation", "DeleteObjectTagging", "DeleteObjects",
+		"PutObject", "PutObjectAcl", "PutObjectAnnotation", "PutObjectLegalHold",
+		"PutObjectRetention", "PutObjectTagging", "RestoreObject", "UpdateObjectEncryption",
+		"UploadPart", "UploadPartCopy",
+	}}
+
+	readEvents = dataEvents{readOnly: true, names: []string{
+		"GetObject", "GetObjectAcl", "GetObjectAnnotation", "GetObjectAttributes",
+		"GetObjectLegalHold", "GetObjectRetention", "GetObjectTagging", "GetObjectTorrent",
+		"HeadBucket", "HeadObject", "ListObjectAnnotations", "ListObjectVersions",
+		"ListObjects", "ListParts", "SelectObjectContent",
+	}}
+)
+
+// logsEvents reports whether a trail's event selectors cover all events of a
+// kind for every object in the bucket. The selectors can share the work, for
+// example with one selector per event name.
+func logsEvents(selectors *cloudtrail.GetEventSelectorsOutput, bucketName string, events dataEvents) bool {
+	objectPrefix := fmt.Sprintf("arn:aws:s3:::%s/", bucketName)
+	if slices.ContainsFunc(selectors.EventSelectors, func(es cloudtrailtypes.EventSelector) bool {
+		return classicSelectorCovers(es, objectPrefix, events.readOnly)
+	}) {
+		return true
+	}
+	return !slices.ContainsFunc(events.names, func(eventName string) bool {
+		return !slices.ContainsFunc(selectors.AdvancedEventSelectors, func(aes cloudtrailtypes.AdvancedEventSelector) bool {
+			return advancedSelectorCovers(aes, objectPrefix, eventName, events.readOnly)
+		})
+	})
+}
+
+// classicSelectorCovers reports whether a classic event selector logs read or
+// write events for every object whose ARN starts with objectPrefix.
+func classicSelectorCovers(es cloudtrailtypes.EventSelector, objectPrefix string, readOnly bool) bool {
+	excluded := cloudtrailtypes.ReadWriteTypeReadOnly
+	if readOnly {
+		excluded = cloudtrailtypes.ReadWriteTypeWriteOnly
+	}
+	if es.ReadWriteType == excluded {
 		return false
 	}
 	return slices.ContainsFunc(es.DataResources, func(dr cloudtrailtypes.DataResource) bool {
@@ -516,13 +528,13 @@ func classicSelectorCovers(es cloudtrailtypes.EventSelector, objectPrefix string
 }
 
 // advancedSelectorCovers reports whether an advanced event selector logs the
-// given S3 write event for every object whose ARN starts with objectPrefix.
+// given S3 data event for every object whose ARN starts with objectPrefix.
 // An event has to match all fields of a selector.
-func advancedSelectorCovers(aes cloudtrailtypes.AdvancedEventSelector, objectPrefix, eventName string) bool {
+func advancedSelectorCovers(aes cloudtrailtypes.AdvancedEventSelector, objectPrefix, eventName string, readOnly bool) bool {
 	event := map[string]string{
 		"eventCategory":  "Data",
 		"resources.type": "AWS::S3::Object",
-		"readOnly":       "false",
+		"readOnly":       strconv.FormatBool(readOnly),
 		"eventName":      eventName,
 		"eventSource":    "s3.amazonaws.com",
 		"eventType":      "AwsApiCall",
