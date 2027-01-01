@@ -202,8 +202,10 @@ type publicAccessCheck struct {
 }
 
 // publicAccessRefused passes when neither the bucket policy nor an ACL can give
-// public access. That is either because there is no such grant or because the
-// bucket's public access block makes S3 ignore it.
+// access without credentials. That is either because there is no such grant or
+// because the bucket's public access block makes S3 ignore it. The block does
+// not limit a policy that S3 does not consider public, even if that policy
+// allows anyone in some network.
 func publicAccessRefused(payloadData any, check publicAccessCheck) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
 	payload, message := reusable_steps.VerifyPayload(payloadData)
 	if message != "" {
@@ -215,15 +217,19 @@ func publicAccessRefused(payloadData any, check publicAccessCheck) (result gemar
 	aclsIgnored := block != nil && isOn(block.IgnorePublicAcls) || payload.ACL != nil && payload.ACL.Disabled
 
 	var public, unclear []string
-	if !policyBlocked {
-		switch {
-		case payload.BucketPolicy == nil || payload.BucketPolicy.IsPublic == nil:
-			unclear = append(unclear, "The plugin could not read whether the bucket policy is public")
-		case *payload.BucketPolicy.IsPublic && check.anyPublicPolicyFails:
-			public = append(public, "the bucket policy is public")
-		case *payload.BucketPolicy.IsPublic:
-			unclear = append(unclear, "The bucket policy is public, and the plugin does not check which requests it allows")
-		}
+	policy := payload.BucketPolicy
+	switch {
+	case policy == nil:
+		unclear = append(unclear, "The plugin could not read the bucket policy")
+	case !isOn(policy.IsPublic) && policy.AllowsEveryone:
+		unclear = append(unclear, "The bucket policy allows requests by anyone that meet its conditions, such as coming from an IP range. They may need no credentials, and the public access block does not stop them if S3 does not consider the policy public")
+	case policyBlocked:
+	case policy.IsPublic == nil:
+		unclear = append(unclear, "The plugin could not read whether the bucket policy is public")
+	case *policy.IsPublic && check.anyPublicPolicyFails:
+		public = append(public, "the bucket policy is public")
+	case *policy.IsPublic:
+		unclear = append(unclear, "The bucket policy is public, and the plugin does not check which requests it allows")
 	}
 	if !aclsIgnored {
 		if payload.ACL == nil {
@@ -244,7 +250,7 @@ func publicAccessRefused(payloadData any, check publicAccessCheck) (result gemar
 	case len(public) > 0:
 		return gemara.Failed, "The bucket allows public access: " + strings.Join(public, ", ") + ". The bucket's public access block does not stop this. The plugin does not read the account's block, which could", gemara.Medium
 	case len(unclear) > 0:
-		return gemara.NeedsReview, strings.Join(unclear, ". ") + ". Confirm that these requests are refused, for example by turning on all settings of the public access block", confidence
+		return gemara.NeedsReview, strings.Join(unclear, ". ") + ". Confirm that requests without credentials are refused, and that all settings of the public access block are on", confidence
 	case policyBlocked && aclsIgnored:
 		return gemara.Passed, "S3 ignores public ACLs on this bucket, and its public access block restricts public policies to the bucket owner's account", gemara.High
 	}
@@ -268,12 +274,19 @@ func RequestOriginReview(payloadData any) (result gemara.Result, message string,
 
 // --- Core CN04, CN07, CN09 and CN16: Logging and Alerts ---
 
-// AdminActivityLogged reports that configuration changes are logged.
+// AdminActivityLogged verifies that configuration changes are logged. Event
+// history has those to the bucket. Changes to an object's ACL, tags, retention
+// and legal hold are data events, which need a trail.
 func AdminActivityLogged(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
-	if _, message := reusable_steps.VerifyPayload(payloadData); message != "" {
+	payload, message := reusable_steps.VerifyPayload(payloadData)
+	if message != "" {
 		return gemara.Unknown, message, confidence
 	}
-	return gemara.Passed, "CloudTrail event history records each change to the bucket's configuration with its caller, time and result. It is always on and keeps the last 90 days", gemara.High
+	message = "CloudTrail event history records each change to the bucket's configuration with its caller, time and result. It is always on and keeps the last 90 days. "
+	if payload.CloudTrail != nil && payload.CloudTrail.WritesTrail != "" {
+		return gemara.Passed, message + "The CloudTrail trail " + payload.CloudTrail.WritesTrail + " records changes to the settings of objects", gemara.High
+	}
+	return gemara.NeedsReview, message + "It leaves out changes to the settings of objects, such as ACLs, tags and retention, and the plugin found no running trail that logs data events for all object changes. Confirm that these changes are logged", confidence
 }
 
 // DataChangesLogged verifies that CloudTrail logs every change to an object.

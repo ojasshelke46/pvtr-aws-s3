@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudtrail"
 	cloudtrailtypes "github.com/aws/aws-sdk-go-v2/service/cloudtrail/types"
@@ -98,8 +99,12 @@ type RetentionData struct {
 	Years *int32
 }
 
-// PublicAccessBlockData contains S3 public access block configuration.
+// PublicAccessBlockData contains the bucket's S3 public access block
+// configuration. S3 combines it with the account's, which the plugin does not
+// read.
 type PublicAccessBlockData struct {
+	// True when the bucket has no configuration, so that all settings are off
+	NotConfigured         bool
 	BlockPublicAcls       *bool
 	BlockPublicPolicy     *bool
 	IgnorePublicAcls      *bool
@@ -153,18 +158,16 @@ func LoadWithOptions(cfg *config.Config, opts ...Option) (any, error) {
 	defer cancel()
 
 	// Create clients if not injected
+	var awsCfg aws.Config
 	if options.s3Client == nil || options.cloudTrailClient == nil {
-		awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
+		var err error
+		awsCfg, err = awsconfig.LoadDefaultConfig(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load AWS config: %v", err)
 		}
-
-		if options.s3Client == nil {
-			options.s3Client = s3.NewFromConfig(awsCfg)
-		}
-		if options.cloudTrailClient == nil {
-			options.cloudTrailClient = cloudtrail.NewFromConfig(awsCfg)
-		}
+	}
+	if options.s3Client == nil {
+		options.s3Client = s3.NewFromConfig(awsCfg)
 	}
 
 	// Fetch bucket location (critical)
@@ -174,6 +177,12 @@ func LoadWithOptions(cfg *config.Config, opts ...Option) (any, error) {
 	}
 	payload.Region = region
 
+	// CloudTrail lists the trails of one region, and only those of the bucket's
+	// region can record its data events.
+	if options.cloudTrailClient == nil {
+		options.cloudTrailClient = cloudtrail.NewFromConfig(awsCfg, func(o *cloudtrail.Options) { o.Region = region })
+	}
+
 	// Non-critical fetches: populate nil on failure
 	payload.Versioning = fetchVersioning(ctx, options.s3Client, bucketName)
 	payload.Encryption = fetchEncryption(ctx, options.s3Client, bucketName)
@@ -181,7 +190,7 @@ func LoadWithOptions(cfg *config.Config, opts ...Option) (any, error) {
 	payload.PublicAccessBlock = fetchPublicAccessBlock(ctx, options.s3Client, bucketName)
 	payload.Logging = fetchLogging(ctx, options.s3Client, bucketName)
 	payload.BucketPolicy = fetchBucketPolicy(ctx, options.s3Client, bucketName)
-	payload.CloudTrail = fetchCloudTrail(ctx, options.cloudTrailClient, bucketName)
+	payload.CloudTrail = fetchCloudTrail(ctx, options.cloudTrailClient, bucketName, region)
 	payload.ACL = fetchACL(ctx, options.s3Client, bucketName)
 	payload.Lifecycle = fetchLifecycle(ctx, options.s3Client, bucketName)
 	payload.CORS = fetchCORS(ctx, options.s3Client, bucketName)
@@ -259,9 +268,13 @@ func fetchBucketLocation(ctx context.Context, client S3Client, bucketName string
 		return "", err
 	}
 
-	// Empty LocationConstraint means us-east-1
-	if resp.LocationConstraint == "" {
+	switch resp.LocationConstraint {
+	case "":
+		// Empty LocationConstraint means us-east-1
 		return "us-east-1", nil
+	case s3types.BucketLocationConstraintEu:
+		// Old buckets in eu-west-1 can have EU
+		return "eu-west-1", nil
 	}
 	return string(resp.LocationConstraint), nil
 }
@@ -353,7 +366,7 @@ func fetchPublicAccessBlock(ctx context.Context, client S3Client, bucketName str
 	})
 	if isNotConfigured(err, "NoSuchPublicAccessBlockConfiguration") {
 		off := false
-		return &PublicAccessBlockData{BlockPublicAcls: &off, BlockPublicPolicy: &off, IgnorePublicAcls: &off, RestrictPublicBuckets: &off}
+		return &PublicAccessBlockData{NotConfigured: true, BlockPublicAcls: &off, BlockPublicPolicy: &off, IgnorePublicAcls: &off, RestrictPublicBuckets: &off}
 	}
 	if err != nil {
 		return nil
@@ -412,7 +425,7 @@ func fetchBucketTags(ctx context.Context, client S3Client, bucketName string) ma
 	return tags
 }
 
-func fetchCloudTrail(ctx context.Context, client CloudTrailClient, bucketName string) *CloudTrailData {
+func fetchCloudTrail(ctx context.Context, client CloudTrailClient, bucketName, region string) *CloudTrailData {
 	trails, err := client.DescribeTrails(ctx, &cloudtrail.DescribeTrailsInput{})
 	if err != nil {
 		return nil
@@ -437,6 +450,12 @@ func fetchCloudTrail(ctx context.Context, client CloudTrailClient, bucketName st
 		}
 		if trail.S3BucketName != nil && !slices.Contains(ct.LogBuckets, *trail.S3BucketName) {
 			ct.LogBuckets = append(ct.LogBuckets, *trail.S3BucketName)
+		}
+
+		// S3 sends data events only to trails in the bucket's region and to
+		// multi-region trails.
+		if !aws.ToBool(trail.IsMultiRegionTrail) && aws.ToString(trail.HomeRegion) != region {
+			continue
 		}
 
 		selectors, err := client.GetEventSelectors(ctx, &cloudtrail.GetEventSelectorsInput{

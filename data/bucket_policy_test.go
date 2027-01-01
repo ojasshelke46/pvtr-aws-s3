@@ -90,6 +90,25 @@ func TestFetchBucketPolicyConditions(t *testing.T) {
 	}
 }
 
+func TestFetchBucketPolicyAllowsEveryone(t *testing.T) {
+	for statement, want := range map[string]bool{
+		`{"Effect":"Allow","Principal":"*","Condition":{"IpAddress":{"aws:SourceIp":"192.0.2.0/24"}}}`:      true,
+		`{"Effect":"Allow","Principal":{"AWS":"*"},"Condition":{"StringEquals":{"aws:SourceVpc":"vpc-1"}}}`: true,
+		`{"Effect":"Allow","Principal":{"AWS":["123456789012","*"]}}`:                                       true,
+		`{"Effect":"Allow","NotPrincipal":{"AWS":"123456789012"}}`:                                          true,
+		`{"Effect":"Allow","Principal":{"AWS":"123456789012"}}`:                                             false,
+		`{"Effect":"Allow","Principal":{"Service":"logging.s3.amazonaws.com"}}`:                             false,
+		`{"Effect":"Deny","Principal":"*"}`:                                                                 false,
+		`{"Effect":"Deny","NotPrincipal":{"AWS":"123456789012"}}`:                                           false,
+	} {
+		policy := `{"Statement":[{"Effect":"Deny","Principal":"*"},` + statement + `]}`
+		got := fetchBucketPolicy(context.Background(), &mockS3Client{policyResp: &s3.GetBucketPolicyOutput{Policy: &policy}}, "my-bucket")
+		if got == nil || got.AllowsEveryone != want {
+			t.Errorf("%s: got %+v, want AllowsEveryone %v", statement, got, want)
+		}
+	}
+}
+
 func TestFetchBucketPolicyStatus(t *testing.T) {
 	policy := `{"Statement":[]}`
 	withStatus := func(status *s3.GetBucketPolicyStatusOutput, err error) *mockS3Client {

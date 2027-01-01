@@ -63,22 +63,23 @@ func TestLoadWithOptions_LocationError(t *testing.T) {
 	}
 }
 
-func TestLoadWithOptions_EmptyLocationIsUsEast1(t *testing.T) {
-	opts := []Option{
-		WithS3Client(&mockS3Client{
-			locationResp: &s3.GetBucketLocationOutput{
-				LocationConstraint: "",
-			},
-		}),
-		WithCloudTrailClient(&mockCloudTrailClient{}),
-	}
-	result, err := LoadWithOptions(testConfig("my-bucket"), opts...)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	payload := result.(Payload)
-	if payload.Region != "us-east-1" {
-		t.Errorf("Region = %q, want %q", payload.Region, "us-east-1")
+func TestLoadWithOptions_Region(t *testing.T) {
+	for location, want := range map[s3types.BucketLocationConstraint]string{
+		"":          "us-east-1",
+		"EU":        "eu-west-1",
+		"eu-west-3": "eu-west-3",
+	} {
+		opts := []Option{
+			WithS3Client(&mockS3Client{locationResp: &s3.GetBucketLocationOutput{LocationConstraint: location}}),
+			WithCloudTrailClient(&mockCloudTrailClient{}),
+		}
+		result, err := LoadWithOptions(testConfig("my-bucket"), opts...)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := result.(Payload).Region; got != want {
+			t.Errorf("location %q: Region = %q, want %q", location, got, want)
+		}
 	}
 }
 
@@ -418,14 +419,14 @@ func TestLoadWithOptions_BucketPolicyAllowOnly(t *testing.T) {
 // --- fetchCloudTrail ---
 
 func TestLoadWithOptions_CloudTrailClassicSelector(t *testing.T) {
-	trailARN := "arn:aws:cloudtrail:us-east-1:123456789012:trail/my-trail"
+	trailARN := "arn:aws:cloudtrail:us-east-2:123456789012:trail/my-trail"
 	s3Type := "AWS::S3::Object"
 	opts := []Option{
 		WithS3Client(&mockS3Client{}),
 		WithCloudTrailClient(&mockCloudTrailClient{
 			describeResp: &cloudtrailOutput{
 				TrailList: []cloudtrailtypes.Trail{
-					{TrailARN: &trailARN},
+					{TrailARN: &trailARN, HomeRegion: ptr("us-east-2")},
 				},
 			},
 			selectorsResp: &selectorsOutput{
@@ -472,14 +473,14 @@ func TestLoadWithOptions_CloudTrailNoTrails(t *testing.T) {
 }
 
 func TestLoadWithOptions_CloudTrailAdvancedSelector(t *testing.T) {
-	trailARN := "arn:aws:cloudtrail:us-east-1:123456789012:trail/advanced-trail"
+	trailARN := "arn:aws:cloudtrail:us-east-2:123456789012:trail/advanced-trail"
 	resourceTypeField := "resources.type"
 	opts := []Option{
 		WithS3Client(&mockS3Client{}),
 		WithCloudTrailClient(&mockCloudTrailClient{
 			describeResp: &cloudtrailOutput{
 				TrailList: []cloudtrailtypes.Trail{
-					{TrailARN: &trailARN},
+					{TrailARN: &trailARN, HomeRegion: ptr("us-east-2")},
 				},
 			},
 			selectorsResp: &selectorsOutput{

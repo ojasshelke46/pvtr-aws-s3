@@ -93,6 +93,10 @@ func TestPublicAccessSteps(t *testing.T) {
 	block := func(acls, policies bool) *d.PublicAccessBlockData {
 		return &d.PublicAccessBlockData{IgnorePublicAcls: &acls, RestrictPublicBuckets: &policies}
 	}
+	// Allows anyone that meets a condition, such as an IP range.
+	conditional := func(public *bool) *d.BucketPolicyData {
+		return &d.BucketPolicyData{IsPublic: public, AllowsEveryone: true}
+	}
 	disabled := &d.ACLData{Disabled: true, PublicGrants: grants("FULL_CONTROL").PublicGrants}
 
 	type results struct{ read, modify, list gemara.Result }
@@ -104,18 +108,24 @@ func TestPublicAccessSteps(t *testing.T) {
 	}{
 		{"nothing readable", d.Payload{}, results{review, review, review}},
 		{"blocked", d.Payload{PublicAccessBlock: block(true, true), BucketPolicy: policy(true), ACL: grants("FULL_CONTROL")}, results{passed, passed, passed}},
-		{"blocked, the rest unreadable", d.Payload{PublicAccessBlock: block(true, true)}, results{passed, passed, passed}},
+		{"blocked, policy status unreadable", d.Payload{PublicAccessBlock: block(true, true), BucketPolicy: &d.BucketPolicyData{}}, results{passed, passed, passed}},
+		{"blocked, policy unreadable", d.Payload{PublicAccessBlock: block(true, true)}, results{review, review, review}},
+		{"anyone in a network", d.Payload{BucketPolicy: conditional(ptr(false)), ACL: disabled}, results{review, review, review}},
+		{"anyone in a network, blocked", d.Payload{PublicAccessBlock: block(true, true), BucketPolicy: conditional(ptr(false))}, results{review, review, review}},
+		{"anyone in a network, blocked, status unreadable", d.Payload{PublicAccessBlock: block(true, true), BucketPolicy: conditional(nil)}, results{review, review, review}},
+		{"public policy for anyone", d.Payload{BucketPolicy: conditional(ptr(true)), ACL: disabled}, results{failed, review, review}},
+		{"public policy for anyone, blocked", d.Payload{PublicAccessBlock: block(true, true), BucketPolicy: conditional(ptr(true))}, results{passed, passed, passed}},
 		{"no public policy, ACLs disabled", d.Payload{BucketPolicy: policy(false), ACL: disabled}, results{passed, passed, passed}},
 		{"no public policy, public ACLs ignored", d.Payload{PublicAccessBlock: block(true, false), BucketPolicy: policy(false)}, results{passed, passed, passed}},
 		{"no public policy, object ACLs possible", d.Payload{BucketPolicy: policy(false), ACL: grants()}, results{review, review, passed}},
 		{"public policy", d.Payload{PublicAccessBlock: block(true, false), BucketPolicy: policy(true)}, results{failed, review, review}},
 		{"unknown policy status", d.Payload{BucketPolicy: &d.BucketPolicyData{}, ACL: disabled}, results{review, review, review}},
-		{"policies blocked, ACL unreadable", d.Payload{PublicAccessBlock: block(false, true)}, results{review, review, review}},
-		{"public read ACL", d.Payload{PublicAccessBlock: block(false, true), ACL: grants("READ")}, results{failed, review, failed}},
-		{"public write ACL", d.Payload{PublicAccessBlock: block(false, true), ACL: grants("WRITE")}, results{failed, failed, passed}},
-		{"public ACL read", d.Payload{PublicAccessBlock: block(false, true), ACL: grants("READ_ACP")}, results{failed, review, passed}},
-		{"public ACL change", d.Payload{PublicAccessBlock: block(false, true), ACL: grants("WRITE_ACP")}, results{failed, failed, passed}},
-		{"public full control", d.Payload{PublicAccessBlock: block(false, true), ACL: grants("FULL_CONTROL")}, results{failed, failed, failed}},
+		{"policies blocked, ACL unreadable", d.Payload{PublicAccessBlock: block(false, true), BucketPolicy: policy(false)}, results{review, review, review}},
+		{"public read ACL", d.Payload{PublicAccessBlock: block(false, true), BucketPolicy: policy(false), ACL: grants("READ")}, results{failed, review, failed}},
+		{"public write ACL", d.Payload{PublicAccessBlock: block(false, true), BucketPolicy: policy(false), ACL: grants("WRITE")}, results{failed, failed, passed}},
+		{"public ACL read", d.Payload{PublicAccessBlock: block(false, true), BucketPolicy: policy(false), ACL: grants("READ_ACP")}, results{failed, review, passed}},
+		{"public ACL change", d.Payload{PublicAccessBlock: block(false, true), BucketPolicy: policy(false), ACL: grants("WRITE_ACP")}, results{failed, failed, passed}},
+		{"public full control", d.Payload{PublicAccessBlock: block(false, true), BucketPolicy: policy(false), ACL: grants("FULL_CONTROL")}, results{failed, failed, failed}},
 	}
 	for _, tt := range tests {
 		runStepCases(t, AnonymousReadRefused, []stepCase{{tt.name + ", read", tt.payload, tt.want.read, ""}})
@@ -123,7 +133,7 @@ func TestPublicAccessSteps(t *testing.T) {
 		runStepCases(t, AnonymousListingRefused, []stepCase{{tt.name + ", list", tt.payload, tt.want.list, ""}})
 	}
 	runStepCases(t, AnonymousReadRefused, []stepCase{
-		{"names the grant", d.Payload{PublicAccessBlock: block(false, true), ACL: grants("READ")}, failed, "the bucket's ACL gives READ to AllUsers"},
+		{"names the grant", d.Payload{PublicAccessBlock: block(false, true), BucketPolicy: policy(false), ACL: grants("READ")}, failed, "the bucket's ACL gives READ to AllUsers"},
 	})
 }
 
@@ -152,7 +162,11 @@ func TestDataEventSteps(t *testing.T) {
 			stepCase{"writes only", trails(d.CloudTrailData{WritesTrail: "arn:w"}, off), gemara.Failed, ""},
 		))
 	}
-	runStepCases(t, AdminActivityLogged, []stepCase{{"any bucket", d.Payload{}, gemara.Passed, "90 days"}})
+	runStepCases(t, AdminActivityLogged, []stepCase{
+		{"writes", trails(d.CloudTrailData{WritesTrail: "arn:w"}, off), gemara.Passed, "arn:w"},
+		{"deletions and reads only", trails(d.CloudTrailData{DeletionsTrail: "arn:d", ReadsTrail: "arn:r"}, off), gemara.NeedsReview, "leaves out changes to the settings of objects"},
+		{"trails unreadable", d.Payload{}, gemara.NeedsReview, "90 days"},
+	})
 }
 
 func TestLogsKeptElsewhere(t *testing.T) {
@@ -250,12 +264,21 @@ func TestStorageSettingSteps(t *testing.T) {
 		{"no rules", origins(), gemara.NotApplicable, ""},
 		{"every origin", origins("https://a.example", "*"), gemara.Failed, "(*)"},
 		{"every https origin", origins("https://*"), gemara.Failed, "(https://*)"},
-		{"subdomains", origins("https://*.example.com"), gemara.Passed, "https://*.example.com"},
+		{"every http origin", origins("http://*"), gemara.Failed, "(http://*)"},
+		{"every scheme and host", origins("http*"), gemara.Failed, "(http*)"},
+		{"every host, in upper case", origins("HTTPS:*"), gemara.Failed, "(HTTPS:*)"},
+		{"every host on one port", origins("https://*:8443"), gemara.Failed, "(https://*:8443)"},
+		{"every origin after a wildcard host", origins("*example.com", "*"), gemara.Failed, "(*)"},
+		{"subdomains", origins("https://a.example", "https://*.example.com"), gemara.NeedsReview, "a wildcard: https://*.example.com."},
+		{"any host that ends in a name", origins("*example.com"), gemara.NeedsReview, "*example.com"},
+		{"any port", origins("https://a.example:*"), gemara.NeedsReview, "https://a.example:*"},
+		{"no wildcard", origins("https://a.example", "http://b.example"), gemara.Passed, "https://a.example, http://b.example"},
 		{"unreadable", d.Payload{}, gemara.NeedsReview, "could not read"},
 	})
 	runStepCases(t, CorsOriginsReview, []stepCase{
 		{"no rules", origins(), gemara.NotApplicable, ""},
 		{"every origin", origins("*"), gemara.Failed, ""},
+		{"subdomains", origins("https://*.example.com"), gemara.NeedsReview, "https://*.example.com"},
 		{"one origin", origins("https://a.example"), gemara.NeedsReview, "https://a.example"},
 	})
 
@@ -265,6 +288,7 @@ func TestStorageSettingSteps(t *testing.T) {
 	runStepCases(t, PublicAccessBlocked, []stepCase{
 		{"on", block(true), gemara.Passed, "refuses policies and ACLs"},
 		{"off", block(false), gemara.Failed, ""},
+		{"not configured", d.Payload{PublicAccessBlock: &d.PublicAccessBlockData{NotConfigured: true}}, gemara.NeedsReview, "The account's block may cover it"},
 		{"unreadable", d.Payload{}, gemara.NeedsReview, "could not read"},
 	})
 	runStepCases(t, PresignedUrlSingleMethod, []stepCase{{"any bucket", d.Payload{}, gemara.Passed, ""}})

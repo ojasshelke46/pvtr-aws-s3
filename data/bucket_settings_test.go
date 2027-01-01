@@ -149,7 +149,7 @@ func TestNotConfiguredIsNotUnreadable(t *testing.T) {
 	if got := fetchReplication(ctx, absent, "b"); !reflect.DeepEqual(got, &ReplicationData{}) {
 		t.Errorf("replication: got %+v", got)
 	}
-	if got := fetchPublicAccessBlock(ctx, absent, "b"); !reflect.DeepEqual(got, &PublicAccessBlockData{&off, &off, &off, &off}) {
+	if got := fetchPublicAccessBlock(ctx, absent, "b"); !reflect.DeepEqual(got, &PublicAccessBlockData{NotConfigured: true, BlockPublicAcls: &off, BlockPublicPolicy: &off, IgnorePublicAcls: &off, RestrictPublicBuckets: &off}) {
 		t.Errorf("public access block: got %+v", got)
 	}
 
@@ -161,7 +161,7 @@ func TestNotConfiguredIsNotUnreadable(t *testing.T) {
 }
 
 func TestFetchCloudTrail(t *testing.T) {
-	trail := cloudtrailtypes.Trail{TrailARN: ptr("arn:t"), S3BucketName: ptr("trail-logs")}
+	trail := cloudtrailtypes.Trail{TrailARN: ptr("arn:t"), S3BucketName: ptr("trail-logs"), HomeRegion: ptr("eu-west-1")}
 	describe := &cloudtrail.DescribeTrailsOutput{TrailList: []cloudtrailtypes.Trail{{}, trail, trail}}
 	selectors := func(readWrite cloudtrailtypes.ReadWriteType) *cloudtrail.GetEventSelectorsOutput {
 		return &cloudtrail.GetEventSelectorsOutput{EventSelectors: []cloudtrailtypes.EventSelector{{
@@ -169,14 +169,28 @@ func TestFetchCloudTrail(t *testing.T) {
 			DataResources: []cloudtrailtypes.DataResource{{Type: ptr("AWS::S3::Object"), Values: []string{"arn:aws:s3"}}},
 		}}}
 	}
+	// in describes the trail as one of another region.
+	in := func(homeRegion *string, multiRegion *bool) *mockCloudTrailClient {
+		moved := trail
+		moved.HomeRegion, moved.IsMultiRegionTrail = homeRegion, multiRegion
+		return &mockCloudTrailClient{
+			describeResp:  &cloudtrail.DescribeTrailsOutput{TrailList: []cloudtrailtypes.Trail{moved}},
+			selectorsResp: selectors(cloudtrailtypes.ReadWriteTypeAll),
+		}
+	}
 	logs := []string{"trail-logs"}
+	all := &CloudTrailData{DeletionsTrail: "arn:t", WritesTrail: "arn:t", ReadsTrail: "arn:t", LogBuckets: logs}
 	tests := []struct {
 		name   string
 		client *mockCloudTrailClient
 		want   *CloudTrailData
 	}{
 		{"all events", &mockCloudTrailClient{describeResp: describe, selectorsResp: selectors(cloudtrailtypes.ReadWriteTypeAll)},
-			&CloudTrailData{DeletionsTrail: "arn:t", WritesTrail: "arn:t", ReadsTrail: "arn:t", LogBuckets: logs}},
+			all},
+		{"another region", in(ptr("us-east-1"), ptr(false)), &CloudTrailData{LogBuckets: logs}},
+		{"another region, scope unknown", in(ptr("us-east-1"), nil), &CloudTrailData{LogBuckets: logs}},
+		{"multi-region trail of another region", in(ptr("us-east-1"), ptr(true)), all},
+		{"region unknown", in(nil, nil), &CloudTrailData{LogBuckets: logs}},
 		{"writes", &mockCloudTrailClient{describeResp: describe, selectorsResp: selectors(cloudtrailtypes.ReadWriteTypeWriteOnly)},
 			&CloudTrailData{DeletionsTrail: "arn:t", WritesTrail: "arn:t", LogBuckets: logs}},
 		{"reads", &mockCloudTrailClient{describeResp: describe, selectorsResp: selectors(cloudtrailtypes.ReadWriteTypeReadOnly)},
@@ -191,7 +205,7 @@ func TestFetchCloudTrail(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := fetchCloudTrail(context.Background(), tt.client, "b"); !reflect.DeepEqual(got, tt.want) {
+			if got := fetchCloudTrail(context.Background(), tt.client, "b", "eu-west-1"); !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("got %+v, want %+v", got, tt.want)
 			}
 		})

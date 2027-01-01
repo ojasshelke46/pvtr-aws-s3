@@ -20,6 +20,11 @@ type BucketPolicyData struct {
 	// True when the policy denies every request sent with TLS 1.2 or earlier
 	RequiresTLS13        bool
 	HasKMSKeyRestriction bool
+	// True when a statement allows requests by anyone, even if it has
+	// conditions. S3 does not consider the policy public if they limit the
+	// requests to fixed values, such as an IP range, but the requests from there
+	// still need no credentials.
+	AllowsEveryone bool
 	// Whether S3 considers the policy public. Nil when S3 did not say.
 	IsPublic   *bool
 	PolicyJSON string
@@ -41,13 +46,14 @@ func (m *oneOrMany[T]) UnmarshalJSON(raw []byte) error {
 }
 
 // bucketPolicyStatement represents a single statement in an S3 bucket policy.
-// NotPrincipal, NotAction and NotResource are left out. A statement that uses
-// them has an empty Principal, Action or Resource, so it covers nothing here.
+// NotAction and NotResource are left out. A statement that uses them has an
+// empty Action or Resource, so it covers nothing here.
 type bucketPolicyStatement struct {
-	Effect    string
-	Principal json.RawMessage
-	Action    oneOrMany[string]
-	Resource  oneOrMany[string]
+	Effect       string
+	Principal    json.RawMessage
+	NotPrincipal json.RawMessage
+	Action       oneOrMany[string]
+	Resource     oneOrMany[string]
 	// operator, then condition key, then values
 	Condition map[string]map[string]oneOrMany[any]
 }
@@ -78,6 +84,10 @@ func fetchBucketPolicy(ctx context.Context, client S3Client, bucketName string) 
 		PolicyJSON:       *resp.Policy,
 		HasSSLOnlyPolicy: doc.deniesEveryRequest(bucketName, isPlainHTTP),
 		RequiresTLS13:    doc.deniesEveryRequest(bucketName, isBelowTLS13),
+		// An Allow with NotPrincipal names everyone but a few.
+		AllowsEveryone: slices.ContainsFunc(doc.Statement, func(stmt bucketPolicyStatement) bool {
+			return stmt.Effect == "Allow" && (stmt.forEveryone() || stmt.NotPrincipal != nil)
+		}),
 	}
 	for _, stmt := range doc.Statement {
 		if stmt.Effect != "Deny" {

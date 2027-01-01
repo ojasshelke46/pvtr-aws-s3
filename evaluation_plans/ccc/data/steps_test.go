@@ -252,6 +252,19 @@ func TestPublicAccessBlockEnabled(t *testing.T) {
 			wantResult: gemara.Failed,
 		},
 		{
+			name: "no configuration on the bucket returns NeedsReview",
+			payload: d.Payload{
+				PublicAccessBlock: &d.PublicAccessBlockData{
+					NotConfigured:         true,
+					BlockPublicAcls:       ptr(false),
+					BlockPublicPolicy:     ptr(false),
+					IgnorePublicAcls:      ptr(false),
+					RestrictPublicBuckets: ptr(false),
+				},
+			},
+			wantResult: gemara.NeedsReview,
+		},
+		{
 			name:       "nil PublicAccessBlock returns Unknown",
 			payload:    d.Payload{},
 			wantResult: gemara.Unknown,

@@ -138,6 +138,10 @@ func PublicAccessBlockEnabled(payloadData any) (result gemara.Result, message st
 		return gemara.Unknown, "Public access block configuration not available", confidence
 	}
 
+	if payload.PublicAccessBlock.NotConfigured {
+		return gemara.NeedsReview, "The bucket has no public access block of its own. The account's block may cover it, but the plugin does not read that one. Confirm that all settings of the account's block are on, or turn them on for the bucket", confidence
+	}
+
 	if payload.PublicAccessBlock.BlockPublicAcls == nil ||
 		payload.PublicAccessBlock.BlockPublicPolicy == nil ||
 		payload.PublicAccessBlock.IgnorePublicAcls == nil ||
@@ -547,6 +551,18 @@ func NoncurrentVersionsExpire(payloadData any) (result gemara.Result, message st
 
 // --- CN12: CORS Origins ---
 
+// matchesEveryHost reports whether the wildcard in an allowed origin stands for
+// the whole host, as in *, http* and https://*:8443. S3 allows one wildcard
+// anywhere in an origin.
+func matchesEveryHost(origin string) bool {
+	before, after, found := strings.Cut(strings.ToLower(origin), "*")
+	if !found || !strings.HasPrefix("http://", before) && !strings.HasPrefix("https://", before) {
+		return false
+	}
+	port, hasPort := strings.CutPrefix(after, ":")
+	return after == "" || hasPort && strings.Trim(port, "0123456789") == ""
+}
+
 // CorsWildcardOriginAbsent verifies that no CORS rule allows every origin.
 func CorsWildcardOriginAbsent(payloadData any) (result gemara.Result, message string, confidence gemara.ConfidenceLevel) {
 	payload, message := reusable_steps.VerifyPayload(payloadData)
@@ -559,10 +575,17 @@ func CorsWildcardOriginAbsent(payloadData any) (result gemara.Result, message st
 	if len(payload.CORS.AllowedOrigins) == 0 {
 		return gemara.NotApplicable, "The bucket has no CORS rules that allow an origin", gemara.High
 	}
+	var wildcards []string
 	for _, origin := range payload.CORS.AllowedOrigins {
-		if origin == "*" || origin == "http://*" || origin == "https://*" {
+		if matchesEveryHost(origin) {
 			return gemara.Failed, "A CORS rule on the bucket allows every origin (" + origin + ")", gemara.High
 		}
+		if strings.Contains(origin, "*") {
+			wildcards = append(wildcards, origin)
+		}
+	}
+	if len(wildcards) > 0 {
+		return gemara.NeedsReview, "CORS rules on the bucket allow origins with a wildcard: " + strings.Join(wildcards, ", ") + ". The wildcard can match more than subdomains, as in *example.com. Confirm that only approved origins match", confidence
 	}
 	return gemara.Passed, "No CORS rule on the bucket allows every origin. Allowed: " + strings.Join(payload.CORS.AllowedOrigins, ", "), gemara.High
 }
