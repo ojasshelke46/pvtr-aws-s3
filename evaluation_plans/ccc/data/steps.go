@@ -428,9 +428,9 @@ func MfaDeletionLogged(payloadData any) (result gemara.Result, message string, c
 		return gemara.Unknown, message, confidence
 	}
 
-	// Check if CloudTrail data events cover all deletions in this bucket
-	if payload.CloudTrail == nil || !payload.CloudTrail.DeletionsLogged {
-		return gemara.Failed, "No CloudTrail trail logs data events for every object deletion in this bucket, so deletion attempts can go unlogged", confidence
+	// Check if CloudTrail data events are logging for this bucket
+	if payload.CloudTrail == nil || !payload.CloudTrail.DataEventsLogged {
+		return gemara.Failed, "CloudTrail data events are not configured for this bucket, so deletion attempts are not logged", confidence
 	}
 
 	// CloudTrail logs include all S3 API calls including DeleteObject

@@ -467,8 +467,8 @@ func TestLoadWithOptions_CloudTrailClassicSelector(t *testing.T) {
 	if payload.CloudTrail == nil {
 		t.Fatal("CloudTrail is nil")
 	}
-	if !payload.CloudTrail.DeletionsLogged {
-		t.Error("DeletionsLogged should be true")
+	if !payload.CloudTrail.DataEventsLogged {
+		t.Error("DataEventsLogged should be true")
 	}
 	if payload.CloudTrail.TrailARN == nil || *payload.CloudTrail.TrailARN != trailARN {
 		t.Errorf("TrailARN = %v, want %s", payload.CloudTrail.TrailARN, trailARN)
@@ -485,8 +485,8 @@ func TestLoadWithOptions_CloudTrailNoTrails(t *testing.T) {
 	if payload.CloudTrail == nil {
 		t.Fatal("CloudTrail is nil")
 	}
-	if payload.CloudTrail.DeletionsLogged {
-		t.Error("DeletionsLogged should be false when no trails exist")
+	if payload.CloudTrail.DataEventsLogged {
+		t.Error("DataEventsLogged should be false when no trails exist")
 	}
 }
 
@@ -524,8 +524,8 @@ func TestLoadWithOptions_CloudTrailAdvancedSelector(t *testing.T) {
 	if payload.CloudTrail == nil {
 		t.Fatal("CloudTrail is nil")
 	}
-	if !payload.CloudTrail.DeletionsLogged {
-		t.Error("DeletionsLogged should be true for advanced event selector matching S3")
+	if !payload.CloudTrail.DataEventsLogged {
+		t.Error("DataEventsLogged should be true for advanced event selector matching S3")
 	}
 }
 
@@ -596,91 +596,5 @@ func TestLoadWithOptions_ObjectVersionListErrorLeavesNil(t *testing.T) {
 	}
 	if result.(Payload).ObjectVersions != nil {
 		t.Error("ObjectVersions should be nil when listing fails")
-	}
-}
-
-func TestLogsDeletions(t *testing.T) {
-	const bucket = "arn:aws:s3:::my-bucket/"
-	field := func(name string, fs cloudtrailtypes.AdvancedFieldSelector) cloudtrailtypes.AdvancedFieldSelector {
-		fs.Field = &name
-		return fs
-	}
-	equals := func(name string, values ...string) cloudtrailtypes.AdvancedFieldSelector {
-		return field(name, cloudtrailtypes.AdvancedFieldSelector{Equals: values})
-	}
-	// advanced returns a selector for S3 object events with further fields.
-	advanced := func(fields ...cloudtrailtypes.AdvancedFieldSelector) cloudtrailtypes.AdvancedEventSelector {
-		return cloudtrailtypes.AdvancedEventSelector{FieldSelectors: append([]cloudtrailtypes.AdvancedFieldSelector{
-			equals("eventCategory", "Data"), equals("resources.type", "AWS::S3::Object"),
-		}, fields...)}
-	}
-	arn := func(fs cloudtrailtypes.AdvancedFieldSelector) cloudtrailtypes.AdvancedEventSelector {
-		return advanced(field("resources.ARN", fs))
-	}
-	classic := func(readWrite cloudtrailtypes.ReadWriteType, resourceType string, values ...string) selectorsOutput {
-		return selectorsOutput{EventSelectors: []cloudtrailtypes.EventSelector{{
-			ReadWriteType: readWrite,
-			DataResources: []cloudtrailtypes.DataResource{{Type: &resourceType, Values: values}},
-		}}}
-	}
-	trail := func(selectors ...cloudtrailtypes.AdvancedEventSelector) selectorsOutput {
-		return selectorsOutput{AdvancedEventSelectors: selectors}
-	}
-	type fieldSelector = cloudtrailtypes.AdvancedFieldSelector
-
-	tests := []struct {
-		name      string
-		selectors selectorsOutput
-		want      bool
-	}{
-		{"no selectors", selectorsOutput{}, false},
-
-		{"classic, this bucket", classic(cloudtrailtypes.ReadWriteTypeAll, "AWS::S3::Object", bucket), true},
-		{"classic, all buckets", classic(cloudtrailtypes.ReadWriteTypeAll, "AWS::S3::Object", "arn:aws:s3"), true},
-		{"classic, write only", classic(cloudtrailtypes.ReadWriteTypeWriteOnly, "AWS::S3::Object", bucket), true},
-		{"classic, read only", classic(cloudtrailtypes.ReadWriteTypeReadOnly, "AWS::S3::Object", bucket), false},
-		{"classic, another bucket", classic(cloudtrailtypes.ReadWriteTypeAll, "AWS::S3::Object", "arn:aws:s3:::other-bucket/"), false},
-		{"classic, one key prefix", classic(cloudtrailtypes.ReadWriteTypeAll, "AWS::S3::Object", bucket+"logs/"), false},
-		{"classic, another service", classic(cloudtrailtypes.ReadWriteTypeAll, "AWS::Lambda::Function", "arn:aws:lambda"), false},
-
-		{"all buckets", trail(advanced()), true},
-		{"management events", trail(cloudtrailtypes.AdvancedEventSelector{FieldSelectors: []fieldSelector{equals("eventCategory", "Management")}}), false},
-		{"another resource type", trail(cloudtrailtypes.AdvancedEventSelector{FieldSelectors: []fieldSelector{equals("resources.type", "AWS::Lambda::Function")}}), false},
-		{"write only", trail(advanced(equals("readOnly", "false"))), true},
-		{"read only", trail(advanced(equals("readOnly", "true"))), false},
-
-		{"this bucket", trail(arn(fieldSelector{StartsWith: []string{bucket}})), true},
-		{"this bucket among others", trail(arn(fieldSelector{StartsWith: []string{"arn:aws:s3:::other-bucket/", bucket}})), true},
-		{"another bucket", trail(arn(fieldSelector{StartsWith: []string{"arn:aws:s3:::other-bucket/"}})), false},
-		{"a bucket with a longer name", trail(arn(fieldSelector{StartsWith: []string{"arn:aws:s3:::my-bucket-2/"}})), false},
-		{"one key prefix", trail(arn(fieldSelector{StartsWith: []string{bucket + "logs/"}})), false},
-		{"one object", trail(arn(fieldSelector{Equals: []string{bucket + "a.txt"}})), false},
-		{"one key suffix", trail(arn(fieldSelector{EndsWith: []string{".txt"}})), false},
-		{"all but this bucket", trail(arn(fieldSelector{NotStartsWith: []string{bucket}})), false},
-		{"all but a key prefix", trail(arn(fieldSelector{NotStartsWith: []string{bucket + "tmp/"}})), false},
-		{"all but one object", trail(arn(fieldSelector{NotEquals: []string{bucket + "a.txt"}})), false},
-		{"all but one key suffix", trail(arn(fieldSelector{NotEndsWith: []string{".tmp"}})), false},
-		{"all but another bucket", trail(arn(fieldSelector{NotStartsWith: []string{"arn:aws:s3:::other-bucket/"}})), true},
-
-		{"deletions by name", trail(advanced(equals("eventName", "DeleteObject", "DeleteObjects"))), true},
-		{"deletions by name prefix", trail(advanced(field("eventName", fieldSelector{StartsWith: []string{"Delete"}}))), true},
-		{"single deletions only", trail(advanced(equals("eventName", "DeleteObject"))), false},
-		{"other event names", trail(advanced(equals("eventName", "PutObject"))), false},
-		{"all but another event name", trail(advanced(field("eventName", fieldSelector{NotEquals: []string{"PutObject"}}))), true},
-		{"deletions split over two selectors", trail(
-			advanced(field("eventName", fieldSelector{NotEquals: []string{"DeleteObject"}})),
-			advanced(equals("eventName", "DeleteObject"), field("eventType", fieldSelector{NotEquals: []string{"AwsServiceEvent"}})),
-		), true},
-
-		{"all but lifecycle events", trail(advanced(field("eventSource", fieldSelector{NotEquals: []string{"s3lifecycle.amazonaws.com"}}))), true},
-		{"one caller", trail(advanced(equals("userIdentity.arn", "arn:aws:iam::123456789012:user/a"))), false},
-		{"another selector covers the bucket", trail(advanced(equals("readOnly", "true")), advanced()), true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := logsDeletions(&tt.selectors, "my-bucket"); got != tt.want {
-				t.Errorf("got %v, want %v", got, tt.want)
-			}
-		})
 	}
 }

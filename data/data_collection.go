@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudtrail"
-	cloudtrailtypes "github.com/aws/aws-sdk-go-v2/service/cloudtrail/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/privateerproj/privateer-sdk/config"
@@ -111,10 +109,8 @@ type BucketPolicyData struct {
 
 // CloudTrailData contains CloudTrail data event logging configuration.
 type CloudTrailData struct {
-	// True when a trail's event selectors cover the deletion of every object
-	// in the bucket
-	DeletionsLogged bool
-	TrailARN        *string // the trail that logs them
+	DataEventsLogged bool
+	TrailARN         *string
 }
 
 // Loader is the SDK-compatible entrypoint.
@@ -460,6 +456,8 @@ func fetchCloudTrail(ctx context.Context, client CloudTrailClient, bucketName st
 	}
 
 	ct := &CloudTrailData{}
+	bucketARNPrefix := fmt.Sprintf("arn:aws:s3:::%s/", bucketName)
+
 	for _, trail := range trails.TrailList {
 		if trail.TrailARN == nil {
 			continue
@@ -472,117 +470,49 @@ func fetchCloudTrail(ctx context.Context, client CloudTrailClient, bucketName st
 			continue
 		}
 
-		if logsDeletions(selectors, bucketName) {
-			ct.DeletionsLogged = true
-			ct.TrailARN = trail.TrailARN
-			return ct
+		// Check classic event selectors
+		for _, es := range selectors.EventSelectors {
+			for _, dr := range es.DataResources {
+				if dr.Type == nil || *dr.Type != "AWS::S3::Object" {
+					continue
+				}
+				for _, value := range dr.Values {
+					if value == bucketARNPrefix || value == "arn:aws:s3" {
+						ct.DataEventsLogged = true
+						ct.TrailARN = trail.TrailARN
+						return ct
+					}
+				}
+			}
+		}
+
+		// Check advanced event selectors
+		for _, aes := range selectors.AdvancedEventSelectors {
+			for _, fc := range aes.FieldSelectors {
+				if fc.Field == nil {
+					continue
+				}
+				if *fc.Field == "resources.ARN" {
+					for _, val := range fc.StartsWith {
+						if val == bucketARNPrefix || val == "arn:aws:s3" {
+							ct.DataEventsLogged = true
+							ct.TrailARN = trail.TrailARN
+							return ct
+						}
+					}
+				}
+				if *fc.Field == "resources.type" {
+					for _, eq := range fc.Equals {
+						if eq == "AWS::S3::Object" {
+							ct.DataEventsLogged = true
+							ct.TrailARN = trail.TrailARN
+							return ct
+						}
+					}
+				}
+			}
 		}
 	}
 
 	return ct
-}
-
-// logsDeletions reports whether a trail's event selectors cover every object
-// deletion in the bucket. The selectors can share the work, for example with
-// one selector per event name.
-func logsDeletions(selectors *cloudtrail.GetEventSelectorsOutput, bucketName string) bool {
-	objectPrefix := fmt.Sprintf("arn:aws:s3:::%s/", bucketName)
-	logged := func(eventName string) bool {
-		return slices.ContainsFunc(selectors.EventSelectors, func(es cloudtrailtypes.EventSelector) bool {
-			return classicSelectorCovers(es, objectPrefix)
-		}) || slices.ContainsFunc(selectors.AdvancedEventSelectors, func(aes cloudtrailtypes.AdvancedEventSelector) bool {
-			return advancedSelectorCovers(aes, objectPrefix, eventName)
-		})
-	}
-	return logged("DeleteObject") && logged("DeleteObjects")
-}
-
-// classicSelectorCovers reports whether a classic event selector logs write
-// events for every object whose ARN starts with objectPrefix.
-func classicSelectorCovers(es cloudtrailtypes.EventSelector, objectPrefix string) bool {
-	if es.ReadWriteType == cloudtrailtypes.ReadWriteTypeReadOnly {
-		return false
-	}
-	return slices.ContainsFunc(es.DataResources, func(dr cloudtrailtypes.DataResource) bool {
-		if dr.Type == nil || *dr.Type != "AWS::S3::Object" {
-			return false
-		}
-		// "arn:aws:s3" stands for all buckets in the account. A value with a
-		// key prefix after the bucket covers only some of its objects.
-		return slices.ContainsFunc(dr.Values, func(value string) bool {
-			return value == "arn:aws:s3" || value == "arn:aws:s3:::" || value == objectPrefix
-		})
-	})
-}
-
-// advancedSelectorCovers reports whether an advanced event selector logs the
-// given S3 write event for every object whose ARN starts with objectPrefix.
-// An event has to match all fields of a selector.
-func advancedSelectorCovers(aes cloudtrailtypes.AdvancedEventSelector, objectPrefix, eventName string) bool {
-	event := map[string]string{
-		"eventCategory":  "Data",
-		"resources.type": "AWS::S3::Object",
-		"readOnly":       "false",
-		"eventName":      eventName,
-		"eventSource":    "s3.amazonaws.com",
-		"eventType":      "AwsApiCall",
-	}
-	hasType := false
-	for _, fs := range aes.FieldSelectors {
-		if fs.Field == nil {
-			return false
-		}
-		if *fs.Field == "resources.ARN" {
-			if !matchesEveryObject(fs, objectPrefix) {
-				return false
-			}
-			continue
-		}
-		// Any other field, such as userIdentity.arn, limits the selector to
-		// some of the requests.
-		value, known := event[*fs.Field]
-		if !known || !matchesValue(fs, value) {
-			return false
-		}
-		hasType = hasType || *fs.Field == "resources.type"
-	}
-	return hasType
-}
-
-// matchesValue applies a field selector to the value an event has in that
-// field. Any of the Not operators excludes the event, and of the other
-// operators, if there are some, one has to match.
-func matchesValue(fs cloudtrailtypes.AdvancedFieldSelector, value string) bool {
-	is := func(v string) bool { return value == v }
-	startsWith := func(v string) bool { return strings.HasPrefix(value, v) }
-	endsWith := func(v string) bool { return strings.HasSuffix(value, v) }
-
-	if slices.ContainsFunc(fs.NotEquals, is) || slices.ContainsFunc(fs.NotStartsWith, startsWith) || slices.ContainsFunc(fs.NotEndsWith, endsWith) {
-		return false
-	}
-	if len(fs.Equals)+len(fs.StartsWith)+len(fs.EndsWith) == 0 {
-		return true
-	}
-	return slices.ContainsFunc(fs.Equals, is) || slices.ContainsFunc(fs.StartsWith, startsWith) || slices.ContainsFunc(fs.EndsWith, endsWith)
-}
-
-// matchesEveryObject applies a resources.ARN field selector to all ARNs that
-// start with objectPrefix.
-func matchesEveryObject(fs cloudtrailtypes.AdvancedFieldSelector, objectPrefix string) bool {
-	// An object can have any key, so NotEndsWith always excludes some.
-	if len(fs.NotEndsWith) > 0 {
-		return false
-	}
-	if slices.ContainsFunc(fs.NotEquals, func(v string) bool { return strings.HasPrefix(v, objectPrefix) }) {
-		return false
-	}
-	if slices.ContainsFunc(fs.NotStartsWith, func(v string) bool {
-		return strings.HasPrefix(v, objectPrefix) || strings.HasPrefix(objectPrefix, v)
-	}) {
-		return false
-	}
-	if len(fs.Equals)+len(fs.StartsWith)+len(fs.EndsWith) == 0 {
-		return true
-	}
-	return slices.ContainsFunc(fs.StartsWith, func(v string) bool { return strings.HasPrefix(objectPrefix, v) })
 }

@@ -639,14 +639,14 @@ func TestMfaDeletionLogged(t *testing.T) {
 		{
 			name: "CloudTrail data events enabled returns Passed",
 			payload: d.Payload{
-				CloudTrail: &d.CloudTrailData{DeletionsLogged: true},
+				CloudTrail: &d.CloudTrailData{DataEventsLogged: true},
 			},
 			wantResult: gemara.Passed,
 		},
 		{
 			name: "CloudTrail not configured returns Failed",
 			payload: d.Payload{
-				CloudTrail: &d.CloudTrailData{DeletionsLogged: false},
+				CloudTrail: &d.CloudTrailData{DataEventsLogged: false},
 			},
 			wantResult: gemara.Failed,
 		},
