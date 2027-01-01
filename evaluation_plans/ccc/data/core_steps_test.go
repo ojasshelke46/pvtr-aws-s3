@@ -285,9 +285,12 @@ func TestStorageSettingSteps(t *testing.T) {
 	block := func(on bool) d.Payload {
 		return d.Payload{PublicAccessBlock: &d.PublicAccessBlockData{BlockPublicAcls: &on, BlockPublicPolicy: &on, IgnorePublicAcls: &on, RestrictPublicBuckets: &on}}
 	}
+	oneOff := block(true)
+	oneOff.PublicAccessBlock.RestrictPublicBuckets = ptr(false)
 	runStepCases(t, PublicAccessBlocked, []stepCase{
 		{"on", block(true), gemara.Passed, "refuses policies and ACLs"},
-		{"off", block(false), gemara.Failed, ""},
+		{"off", block(false), gemara.NeedsReview, "does not turn on BlockPublicAcls, IgnorePublicAcls, BlockPublicPolicy, RestrictPublicBuckets. The account's block may"},
+		{"one setting off", oneOff, gemara.NeedsReview, "does not turn on RestrictPublicBuckets. The account's block may"},
 		{"not configured", d.Payload{PublicAccessBlock: &d.PublicAccessBlockData{NotConfigured: true}}, gemara.NeedsReview, "The account's block may cover it"},
 		{"unreadable", d.Payload{}, gemara.NeedsReview, "could not read"},
 	})

@@ -149,17 +149,22 @@ func PublicAccessBlockEnabled(payloadData any) (result gemara.Result, message st
 		return gemara.Unknown, "Public access block settings are incomplete", confidence
 	}
 
-	if !*payload.PublicAccessBlock.BlockPublicAcls {
-		return gemara.Failed, "BlockPublicAcls is not enabled", confidence
+	var off []string
+	for _, setting := range []struct {
+		name string
+		on   bool
+	}{
+		{"BlockPublicAcls", *payload.PublicAccessBlock.BlockPublicAcls},
+		{"IgnorePublicAcls", *payload.PublicAccessBlock.IgnorePublicAcls},
+		{"BlockPublicPolicy", *payload.PublicAccessBlock.BlockPublicPolicy},
+		{"RestrictPublicBuckets", *payload.PublicAccessBlock.RestrictPublicBuckets},
+	} {
+		if !setting.on {
+			off = append(off, setting.name)
+		}
 	}
-	if !*payload.PublicAccessBlock.IgnorePublicAcls {
-		return gemara.Failed, "IgnorePublicAcls is not enabled", confidence
-	}
-	if !*payload.PublicAccessBlock.BlockPublicPolicy {
-		return gemara.Failed, "BlockPublicPolicy is not enabled", confidence
-	}
-	if !*payload.PublicAccessBlock.RestrictPublicBuckets {
-		return gemara.Failed, "RestrictPublicBuckets is not enabled", confidence
+	if len(off) > 0 {
+		return gemara.NeedsReview, "The bucket's public access block does not turn on " + strings.Join(off, ", ") + ". The account's block may, but the plugin does not read that one. Confirm that all settings of the account's block are on, or turn them on for the bucket", confidence
 	}
 
 	return gemara.Passed, "All public access block settings are enabled, enforcing uniform bucket-level access", confidence

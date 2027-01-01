@@ -21,9 +21,9 @@ type BucketPolicyData struct {
 	RequiresTLS13        bool
 	HasKMSKeyRestriction bool
 	// True when a statement allows requests by anyone, even if it has
-	// conditions. S3 does not consider the policy public if they limit the
-	// requests to fixed values, such as an IP range, but the requests from there
-	// still need no credentials.
+	// conditions, unless they name the caller. S3 does not consider the policy
+	// public if they limit the requests to fixed values, such as an IP range,
+	// but the requests from there still need no credentials.
 	AllowsEveryone bool
 	// Whether S3 considers the policy public. Nil when S3 did not say.
 	IsPublic   *bool
@@ -86,7 +86,7 @@ func fetchBucketPolicy(ctx context.Context, client S3Client, bucketName string) 
 		RequiresTLS13:    doc.deniesEveryRequest(bucketName, isBelowTLS13),
 		// An Allow with NotPrincipal names everyone but a few.
 		AllowsEveryone: slices.ContainsFunc(doc.Statement, func(stmt bucketPolicyStatement) bool {
-			return stmt.Effect == "Allow" && (stmt.forEveryone() || stmt.NotPrincipal != nil)
+			return stmt.Effect == "Allow" && (stmt.forEveryone() || stmt.NotPrincipal != nil) && !stmt.namesCaller()
 		}),
 	}
 	for _, stmt := range doc.Statement {
@@ -140,6 +140,36 @@ func (stmt bucketPolicyStatement) forEveryone() bool {
 		return false
 	}
 	return slices.Contains(byType["AWS"], "*")
+}
+
+// callerOperators are the condition operators that do not match a request
+// without the key. Negated ones such as StringNotEquals, and those that end in
+// IfExists, do match it.
+var callerOperators = []string{"StringEquals", "StringEqualsIgnoreCase", "StringLike", "ArnEquals", "ArnLike"}
+
+var accountID = regexp.MustCompile(`^[0-9]{12}$`)
+
+// namesCaller reports whether a condition limits the statement to callers from
+// an organization or account, or with some ARN. Such callers need credentials.
+func (stmt bucketPolicyStatement) namesCaller() bool {
+	for operator, keys := range stmt.Condition {
+		if !slices.Contains(callerOperators, strings.TrimPrefix(operator, "ForAnyValue:")) {
+			continue
+		}
+		for key, values := range keys {
+			switch strings.ToLower(key) {
+			case "aws:principalorgid", "aws:principalorgpaths", "aws:principalarn":
+				return true
+			case "aws:principalaccount":
+				// It is "anonymous" for a request without credentials, which a
+				// wildcard matches too.
+				if !slices.ContainsFunc(values, func(value any) bool { return !accountID.MatchString(fmt.Sprint(value)) }) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (stmt bucketPolicyStatement) forEveryAction() bool {

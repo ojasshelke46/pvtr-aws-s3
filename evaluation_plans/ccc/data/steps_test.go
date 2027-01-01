@@ -228,7 +228,7 @@ func TestPublicAccessBlockEnabled(t *testing.T) {
 			wantResult: gemara.Passed,
 		},
 		{
-			name: "BlockPublicAcls disabled returns Failed",
+			name: "BlockPublicAcls disabled returns NeedsReview",
 			payload: d.Payload{
 				PublicAccessBlock: &d.PublicAccessBlockData{
 					BlockPublicAcls:       ptr(false),
@@ -237,10 +237,10 @@ func TestPublicAccessBlockEnabled(t *testing.T) {
 					RestrictPublicBuckets: ptr(true),
 				},
 			},
-			wantResult: gemara.Failed,
+			wantResult: gemara.NeedsReview,
 		},
 		{
-			name: "IgnorePublicAcls disabled returns Failed",
+			name: "IgnorePublicAcls disabled returns NeedsReview",
 			payload: d.Payload{
 				PublicAccessBlock: &d.PublicAccessBlockData{
 					BlockPublicAcls:       ptr(true),
@@ -249,7 +249,7 @@ func TestPublicAccessBlockEnabled(t *testing.T) {
 					RestrictPublicBuckets: ptr(true),
 				},
 			},
-			wantResult: gemara.Failed,
+			wantResult: gemara.NeedsReview,
 		},
 		{
 			name: "no configuration on the bucket returns NeedsReview",

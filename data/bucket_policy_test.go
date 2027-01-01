@@ -100,6 +100,21 @@ func TestFetchBucketPolicyAllowsEveryone(t *testing.T) {
 		`{"Effect":"Allow","Principal":{"Service":"logging.s3.amazonaws.com"}}`:                             false,
 		`{"Effect":"Deny","Principal":"*"}`:                                                                 false,
 		`{"Effect":"Deny","NotPrincipal":{"AWS":"123456789012"}}`:                                           false,
+
+		// Conditions that name the caller, and ones that also match a request
+		// without credentials.
+		`{"Effect":"Allow","Principal":"*","Condition":{"StringEquals":{"aws:PrincipalOrgID":"o-1"}}}`:                                                     false,
+		`{"Effect":"Allow","Principal":"*","Condition":{"StringEquals":{"AWS:principalorgid":["o-1","o-2"]},"IpAddress":{"aws:SourceIp":"192.0.2.0/24"}}}`: false,
+		`{"Effect":"Allow","Principal":"*","Condition":{"ForAnyValue:StringLike":{"aws:PrincipalOrgPaths":"o-1/*"}}}`:                                      false,
+		`{"Effect":"Allow","Principal":"*","Condition":{"ArnLike":{"aws:PrincipalArn":"arn:aws:iam::123456789012:role/*"}}}`:                               false,
+		`{"Effect":"Allow","Principal":"*","Condition":{"StringEquals":{"aws:PrincipalAccount":["123456789012","210987654321"]}}}`:                         false,
+		`{"Effect":"Allow","Principal":"*","Condition":{"StringLike":{"aws:PrincipalAccount":"*"}}}`:                                                       true,
+		`{"Effect":"Allow","Principal":"*","Condition":{"StringEquals":{"aws:PrincipalAccount":["123456789012","anonymous"]}}}`:                            true,
+		`{"Effect":"Allow","Principal":"*","Condition":{"StringNotEquals":{"aws:PrincipalOrgID":"o-1"}}}`:                                                  true,
+		`{"Effect":"Allow","Principal":"*","Condition":{"StringEqualsIfExists":{"aws:PrincipalOrgID":"o-1"}}}`:                                             true,
+		`{"Effect":"Allow","Principal":"*","Condition":{"ForAllValues:StringLike":{"aws:PrincipalOrgPaths":"o-1/*"}}}`:                                     true,
+		`{"Effect":"Allow","Principal":"*","Condition":{"Null":{"aws:PrincipalArn":"true"}}}`:                                                              true,
+		`{"Effect":"Allow","NotPrincipal":{"AWS":"123456789012"},"Condition":{"StringEquals":{"aws:PrincipalOrgID":"o-1"}}}`:                               false,
 	} {
 		policy := `{"Statement":[{"Effect":"Deny","Principal":"*"},` + statement + `]}`
 		got := fetchBucketPolicy(context.Background(), &mockS3Client{policyResp: &s3.GetBucketPolicyOutput{Policy: &policy}}, "my-bucket")
